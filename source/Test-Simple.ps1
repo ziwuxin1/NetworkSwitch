@@ -7,6 +7,8 @@ function Check([bool]$Condition,[string]$Text) { if(-not $Condition){throw "FAIL
 function Throws([scriptblock]$Action,[string]$Text) { $thrown=$false;try{& $Action | Out-Null}catch{$thrown=$true};Check $thrown $Text }
 function Reset-Fixture {
     if(Test-Path $script:StateFile){Remove-Item -LiteralPath $script:StateFile -Force}
+    $settingsPath=Join-Path $StateRoot 'settings.json'
+    if(Test-Path $settingsPath){Remove-Item -LiteralPath $settingsPath -Force}
     $script:A=[pscustomobject]@{InterfaceGuid='11111111-1111-1111-1111-111111111111';Name='Ethernet';ifIndex=10;Status='Up';HardwareInterface=$true}
     $script:Addresses=@([pscustomobject]@{IPAddress='192.168.1.148';PrefixLength=24;AddressState='Preferred'})
     $script:AllAdapters=@($script:A)
@@ -305,5 +307,67 @@ Reset-Fixture
 $script:FailRouteRead=$true
 Throws { Enable-Proxy $script:A.InterfaceGuid } 'Route read access error is not mistaken for an empty table'
 Check ($script:Changes.Count -eq 0) 'Route query failure makes no network changes'
+
+Reset-Fixture
+Check ((Get-ConfiguredGateway) -eq '192.168.1.192') 'Fresh install retains the original default IP'
+$null=Save-Settings '10.20.30.254'
+Check ((Get-ConfiguredGateway) -eq '10.20.30.254' -and $script:Changes.Count -eq 0) 'Save persists custom IP without network writes'
+$settingsBefore=Get-Content (Join-Path $StateRoot 'settings.json') -Raw
+foreach($bad in @('','192','192.168.1.256','192.168.001.2','127.0.0.1','0.0.0.1','224.0.0.1','255.255.255.255','169.254.1.1','::1','192.168.1.1;whoami')) {
+    Throws { Save-Settings $bad } "Reject invalid gateway: $bad"
+}
+Check ((Get-Content (Join-Path $StateRoot 'settings.json') -Raw) -eq $settingsBefore) 'Invalid saves preserve the previous setting'
+Throws { Enable-Proxy $script:A.InterfaceGuid } 'Reject a gateway outside the selected subnet'
+Check ($script:Changes.Count -eq 0 -and -not(Test-Path $script:StateFile)) 'Wrong subnet makes no network changes or backup'
+$script:Addresses=@([pscustomobject]@{IPAddress='10.20.30.45';PrefixLength=24;AddressState='Preferred'})
+$script:Routes[0].NextHop='10.20.30.1'
+$null=Enable-Proxy $script:A.InterfaceGuid
+Check ((Read-State).Gateway -eq '10.20.30.254' -and $script:NameServer -eq '10.20.30.254') 'Custom gateway saved in recovery state and DNS'
+Check (@($script:PersistentRoutes | Where-Object NextHop -eq '10.20.30.254').Count -eq 2) 'Both saved routes use custom gateway'
+Throws { Save-Settings '10.20.30.253' } 'Cannot change IP while a recovery record exists'
+Simulate-Reboot
+Check ((Inspect-Network).Active -and (Inspect-Network).BackupGateway -eq '10.20.30.254') 'Custom gateway remains active after simulated reboot'
+# Preferences may be lost or changed outside the UI; recovery must use its own snapshot.
+[pscustomobject]@{Schema=1;Gateway='172.16.1.2'} | ConvertTo-Json | Set-Content (Join-Path $StateRoot 'settings.json') -Encoding UTF8
+Check ((Inspect-Network).Active) 'Inspect uses the active snapshot even if preferences changed'
+$script:Routes.RemoveAt(2);$script:NameServer=''
+$null=Repair-Network
+Check ((Inspect-Network).Active -and $script:NameServer -eq '10.20.30.254') 'Repair uses saved gateway rather than edited preferences'
+'invalid json' | Set-Content (Join-Path $StateRoot 'settings.json') -Encoding UTF8
+Check ((Inspect-Network).Active -and (Inspect-Network).SettingsError.Length -gt 0) 'Broken preferences do not hide active recovery state'
+$null=Restore-Network
+Check ($script:PersistentRoutes.Count -eq 0 -and $script:NameServer -eq '' -and -not(Test-Path $script:StateFile)) 'Custom gateway can restore even with corrupt preferences'
+$null=Save-Settings '10.20.30.253'
+Check ((Get-ConfiguredGateway) -eq '10.20.30.253') 'Saving repairs corrupt preferences after restore'
+
+Reset-Fixture
+foreach($case in @(
+    @{IP='192.168.50.10';Prefix=24;Target='192.168.50.2'},
+    @{IP='172.16.10.20';Prefix=16;Target='172.16.0.254'},
+    @{IP='10.20.2.10';Prefix=23;Target='10.20.3.254'},
+    @{IP='10.20.2.10';Prefix=23;Target='10.20.3.0'},
+    @{IP='10.20.2.10';Prefix=23;Target='10.20.2.255'},
+    @{IP='10.10.10.1';Prefix=30;Target='10.10.10.2'}
+)) {
+    $address=@([pscustomobject]@{IPAddress=$case.IP;PrefixLength=$case.Prefix;AddressState='Preferred'})
+    Check ((Get-Plan $address $case.Target).Gateway -eq $case.Target) "Accept actual subnet /$($case.Prefix): $($case.Target)"
+}
+$address=@([pscustomobject]@{IPAddress='10.20.2.10';PrefixLength=23;AddressState='Preferred'})
+foreach($bad in @('10.20.2.0','10.20.3.255','10.20.4.1','10.20.2.10')) {
+    Throws { Get-Plan $address $bad } "Reject network, broadcast, outside subnet or self: $bad"
+}
+Throws { Get-Plan @($address[0],$address[0]) '10.20.2.1' } 'Reject ambiguous multiple local addresses'
+$null=Save-Settings '192.168.1.1'
+Throws { Enable-Proxy $script:A.InterfaceGuid } 'Already using target as default gateway needs no switch'
+Check ($script:Changes.Count -eq 0) 'Already-default gateway leaves network untouched'
+
+Reset-Fixture
+$null=Save-Settings '192.168.1.200'
+$script:FailRoute=$true
+Throws { Enable-Proxy $script:A.InterfaceGuid } 'Custom gateway partial enable failure is reported'
+Check ($script:Routes.Count -eq 1 -and $script:PersistentRoutes.Count -eq 0 -and $script:NameServer -eq '' -and -not(Test-Path $script:StateFile)) 'Custom gateway failure rolls back routes and DNS'
+$script:DnsWorks=$false
+Throws { Enable-Proxy $script:A.InterfaceGuid } 'Unresponsive custom DNS blocks switching'
+Check (-not(Test-Path $script:StateFile)) 'DNS preflight failure creates no recovery record'
 
 Write-Output "TOTAL: $script:Passed passed"

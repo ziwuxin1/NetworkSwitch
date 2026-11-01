@@ -1,6 +1,7 @@
 ﻿param(
-    [ValidateSet('Inspect','Proxy','Restore','Repair','Library')][string]$Mode = 'Inspect',
+    [ValidateSet('Inspect','Proxy','Restore','Repair','SaveSettings','Library')][string]$Mode = 'Inspect',
     [string]$AdapterId = '',
+    [string]$Gateway = '',
     [string]$StateRoot = "$env:ProgramData\MAXsGatewaySwitch",
     [int]$OwnerProcessId = 0,
     [long]$OwnerStartTicks = 0
@@ -11,20 +12,60 @@ $ProgressPreference = 'SilentlyContinue'
 $script:Prefixes = @('0.0.0.0/1','128.0.0.0/1')
 $script:StateFile = Join-Path $StateRoot 'restore.json'
 
-function Get-Plan($Addresses) {
-    $good = @($Addresses | Where-Object { [string]$_.AddressState -eq 'Preferred' -and [int]$_.PrefixLength -eq 24 })
-    $lanAddresses = @($good | Where-Object { $_.IPAddress -match '^192\.168\.1\.\d+$' })
-    $proxy = @($good | Where-Object { $_.IPAddress -match '^192\.168\.30\.\d+$' })
-    if ($lanAddresses.Count -gt 0 -and $proxy.Count -gt 0) { throw '同一网卡同时配置了两个家庭网段，请先整理地址。' }
-    if ($lanAddresses.Count -eq 1) {
-        if ($lanAddresses[0].IPAddress -in @('192.168.1.0','192.168.1.1','192.168.1.192','192.168.1.255')) { throw '当前地址属于网关或保留地址，请先检查网络配置。' }
-        return [pscustomobject]@{Gateway='192.168.1.192'; Network='家庭主网络'; Address=$lanAddresses[0].IPAddress}
+function Assert-Gateway([string]$Value) {
+    if ($Value -notmatch '^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$') { throw '请输入完整的 IPv4 地址，例如 192.168.1.192。' }
+    $parts = @($Value.Split('.') | ForEach-Object { [int]$_ })
+    if (@($parts | Where-Object { $_ -gt 255 }).Count -gt 0 -or $parts[0] -eq 0 -or $parts[0] -eq 127 -or $parts[0] -ge 224 -or ($parts[0] -eq 169 -and $parts[1] -eq 254)) { throw '旁路由地址必须是有效的单播 IPv4 地址。' }
+    return $Value
+}
+
+function Get-ConfiguredGateway {
+    $path = Join-Path $StateRoot 'settings.json'
+    if (-not (Test-Path -LiteralPath $path)) { return '192.168.1.192' }
+    $settings = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($settings.Schema -ne 1) { throw 'IP 设置文件格式异常，请重新保存旁路由 IP。' }
+    return Assert-Gateway ([string]$settings.Gateway)
+}
+
+function Save-Settings([string]$Value) {
+    if (Test-Path -LiteralPath $script:StateFile) { throw '请先恢复自动，再修改旁路由 IP。' }
+    $value = Assert-Gateway $Value
+    if (-not (Test-Path -LiteralPath $StateRoot)) { throw '设置目录不存在，请从程序启动。' }
+    $temp = Join-Path $StateRoot 'settings.tmp'
+    [pscustomobject]@{Schema=1; Gateway=$value} | ConvertTo-Json | Set-Content -LiteralPath $temp -Encoding UTF8
+    Move-Item -LiteralPath $temp -Destination (Join-Path $StateRoot 'settings.json') -Force
+    return "旁路由 IP 已保存为 $value；尚未切换网络。"
+}
+
+function Get-Plan($Addresses,[string]$Target = (Get-ConfiguredGateway)) {
+    $target = Assert-Gateway $Target
+    $good = @($Addresses | Where-Object { [string]$_.AddressState -eq 'Preferred' })
+    if (@($good | Where-Object { $_.IPAddress -eq $target }).Count -gt 0) { throw '旁路由 IP 不能与本机 IP 相同。' }
+    $targetBytes = ([System.Net.IPAddress]::Parse($target)).GetAddressBytes()
+    $matches = @()
+    foreach ($address in $good) {
+        $prefix = [int]$address.PrefixLength
+        if ($prefix -lt 1 -or $prefix -gt 30) { continue }
+        $ip = $null
+        if (-not [System.Net.IPAddress]::TryParse([string]$address.IPAddress,[ref]$ip) -or $ip.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) { continue }
+        $local = $ip.GetAddressBytes(); $same = $true; $network = $true; $broadcast = $true
+        for ($i=0; $i -lt 4; $i++) {
+            $bits = [Math]::Max(0,[Math]::Min(8,$prefix - 8*$i))
+            $mask = (255 -shl (8-$bits)) -band 255
+            if (($local[$i] -band $mask) -ne ($targetBytes[$i] -band $mask)) { $same=$false }
+            $hostMask = 255 -bxor $mask
+            $hostBits = $targetBytes[$i] -band $hostMask
+            if ($hostBits -ne 0) { $network=$false }
+            if ($hostBits -ne $hostMask) { $broadcast=$false }
+        }
+        if ($same) {
+            if ($network -or $broadcast) { throw '旁路由 IP 不能是当前子网的网络地址或广播地址。' }
+            $matches += $address
+        }
     }
-    if ($proxy.Count -eq 1) {
-        if ($proxy[0].IPAddress -in @('192.168.30.0','192.168.30.1','192.168.30.255')) { throw '当前地址属于网关或保留地址。' }
-        return [pscustomobject]@{Gateway='192.168.30.1'; Network='Proxy-WiFi'; Address=$proxy[0].IPAddress}
-    }
-    throw '只支持家庭 192.168.1.x/24 或 Proxy-WiFi 192.168.30.x/24。请先连接家庭网络并通过 DHCP 获取地址。'
+    if ($matches.Count -eq 0) { throw "旁路由 $target 与此网卡不在同一 IPv4 子网。请检查 IP 和网卡选择。" }
+    if ($matches.Count -gt 1) { throw '此网卡有多个匹配旁路由的 IPv4 地址，请先整理地址配置。' }
+    return [pscustomobject]@{Gateway=$target; Network='自定义旁路由'; Address=$matches[0].IPAddress}
 }
 
 function Get-AdapterById([string]$Id) {
@@ -51,7 +92,8 @@ function Set-IPv6Enabled($Adapter,[bool]$Enabled) {
 function Read-State {
     if (Test-Path -LiteralPath $script:StateFile) {
         $state = Get-Content -LiteralPath $script:StateFile -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($state.Schema -notin @(1,2) -or $state.Gateway -notin @('192.168.1.192','192.168.30.1')) { throw '还原备份格式异常，未修改网络。' }
+        if ($state.Schema -notin @(1,2) -or [string]::IsNullOrWhiteSpace([string]$state.Gateway)) { throw '还原备份格式异常，未修改网络。' }
+        $null = Assert-Gateway ([string]$state.Gateway)
         if ($state.Schema -eq 2 -and (@($state.RoutePrefixes) -join ',') -ne ($script:Prefixes -join ',')) { throw '持久路由备份格式异常，未修改网络。' }
         return $state
     }
@@ -122,16 +164,6 @@ function Ensure-ProxyRoutes($Adapter,$State) {
     }
 }
 
-function Test-Gateway([string]$Gateway) {
-    $tcp = New-Object System.Net.Sockets.TcpClient
-    try {
-        $wait = $tcp.BeginConnect($Gateway,80,$null,$null)
-        if (-not $wait.AsyncWaitHandle.WaitOne(2500)) { return $false }
-        $tcp.EndConnect($wait)
-        return $true
-    } catch { return $false } finally { $tcp.Close() }
-}
-
 function Assert-OwnerAlive {
     if ($OwnerProcessId -eq 0) { return }
     $owner = Get-Process -Id $OwnerProcessId -ErrorAction SilentlyContinue
@@ -147,11 +179,12 @@ function Assert-CanSwitch($Adapter,$ExistingState=$null,[switch]$SkipConnectivit
     if ([string]$Adapter.Status -ne 'Up' -or ([string]$Adapter.InterfaceGuid).Trim('{}') -notin $physicalIds) { throw '请选择已连接的实体有线或 Wi-Fi 网卡。' }
     $addresses = @(Get-Addresses $Adapter)
     if (@($addresses | Where-Object { [string]$_.AddressState -eq 'Duplicate' }).Count -gt 0) { throw '检测到 IPv4 地址冲突。请先改为自动获取 IP，由路由器分配地址。' }
-    $plan = Get-Plan $addresses
+    $target = if ($ExistingState) { [string]$ExistingState.Gateway } else { Get-ConfiguredGateway }
+    $plan = Get-Plan $addresses $target
     $ipif = Get-NetIPInterface -InterfaceIndex $Adapter.ifIndex -AddressFamily IPv4
     if ([string]$ipif.Dhcp -ne 'Enabled') { throw '此网卡当前使用手动 IPv4。本工具不猜测空闲 IP；请先在 Windows 将 IP 分配改为自动(DHCP)，再切换。原设置未修改。' }
-    if ($plan.Gateway -eq '192.168.30.1') { throw '已经连接 Proxy-WiFi：网关本来就是 192.168.30.1，无需切换。若要一键切换直连/代理，请连接普通家庭网络后使用本工具。' }
     $routes = @(Get-RouteTable 'ActiveStore')
+    if (-not $ExistingState -and @($routes | Where-Object { $_.InterfaceIndex -eq $Adapter.ifIndex -and $_.DestinationPrefix -eq '0.0.0.0/0' -and $_.NextHop -eq $plan.Gateway }).Count -gt 0) { throw '此网卡已经使用该旁路由作为默认网关，无需切换。' }
     $savedRoutes = @(Get-RouteTable 'PersistentStore')
     foreach ($table in @(@{Routes=$routes; Owned=($null -ne $ExistingState)},@{Routes=$savedRoutes; Owned=($ExistingState -and $ExistingState.Schema -eq 2)})) {
         if (@($table.Routes | Where-Object { $_.DestinationPrefix -in $script:Prefixes -and -not ($table.Owned -and $_.InterfaceIndex -eq $Adapter.ifIndex -and $_.NextHop -eq $ExistingState.Gateway -and [int]$_.RouteMetric -eq 7 -and [string]$_.Protocol -eq 'NetMgmt') }).Count -gt 0) { throw '检测到现有 VPN/半默认路由（含重启保留的路由）。请先退出电脑上的 VPN 并处理原路由，再切换。' }
@@ -166,9 +199,8 @@ function Assert-CanSwitch($Adapter,$ExistingState=$null,[switch]$SkipConnectivit
     $proxy = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
     if ($proxy -and ($proxy.ProxyEnable -eq 1 -or -not [string]::IsNullOrWhiteSpace([string]$proxy.AutoConfigURL))) { throw 'Windows 系统代理或 PAC 仍在启用，请先关闭电脑上的代理软件/系统代理。工具不会覆盖原有代理设置。' }
     if (-not $SkipConnectivity) {
-        if (-not (Test-Gateway $plan.Gateway)) { throw '无法连接 iStoreOS 的 192.168.1.192:80。请确认在家庭主网络且 iStoreOS 已开机。未修改网络。' }
         try { Resolve-DnsName example.com -Server $plan.Gateway -Type A -DnsOnly -QuickTimeout -ErrorAction Stop | Out-Null }
-        catch { throw 'iStoreOS DNS 没有响应，未切换。请检查 OpenClash/DNS 服务。' }
+        catch { throw '旁路由 DNS 没有响应，未切换。请检查填写的 IP 和旁路由 DNS 服务。' }
     }
     return $plan
 }
@@ -186,7 +218,7 @@ function Restore-Network {
     $adapter = Get-AdapterById $state.AdapterId
     # Restore the previous DHCP-provided gateways before removing our override.
     $sameNetwork = $false
-    try { $sameNetwork = (Get-Plan (Get-Addresses $adapter)).Gateway -eq $state.Gateway } catch { }
+    try { $sameNetwork = (Get-Plan (Get-Addresses $adapter) $state.Gateway).Gateway -eq $state.Gateway } catch { }
     # Only legacy versions removed DHCP defaults. Never replay them on another LAN.
     foreach ($r in @($state.DefaultRoutes | Where-Object { -not $state.RoutePrefixes -and $sameNetwork })) {
         $exists = @(Get-RouteTable 'ActiveStore' | Where-Object { $_.InterfaceIndex -eq $adapter.ifIndex -and $_.DestinationPrefix -eq '0.0.0.0/0' -and $_.NextHop -eq $r.NextHop -and $_.RouteMetric -eq $r.RouteMetric })
@@ -239,8 +271,7 @@ function Enable-Proxy([string]$Id) {
         # Binding changes may briefly cycle the interface. Wait for the DHCP lease.
         $ready = $false
         for ($n=0; $n -lt 20; $n++) {
-            $current = @(Get-Addresses $adapter | Where-Object { [string]$_.AddressState -eq 'Preferred' -and $_.IPAddress -match '^192\.168\.1\.' })
-            if ($current.Count -gt 0) { $ready=$true; break }
+            try { $null = Get-Plan (Get-Addresses $adapter) $state.Gateway; $ready=$true; break } catch { }
             Start-Sleep -Milliseconds 500
         }
         if (-not $ready) { throw '切换期间网卡没有重新获得地址。' }
@@ -252,10 +283,9 @@ function Enable-Proxy([string]$Id) {
         }
         $dns = @(Get-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -AddressFamily IPv4 | ForEach-Object { $_.ServerAddresses })
         if ($dns.Count -ne 1 -or $dns[0] -ne $plan.Gateway) { throw 'DNS 设置校验失败。' }
-        if (-not (Test-Gateway $plan.Gateway)) { throw '切换后 iStoreOS 不可达。' }
         try { Resolve-DnsName example.com -Server $plan.Gateway -Type A -DnsOnly -QuickTimeout -ErrorAction Stop | Out-Null }
         catch { throw '切换后的 DNS 检查失败。' }
-        return '代理已开启并保存：重启电脑或退出程序后仍经 192.168.1.192 分流，直到点击「恢复自动」。IPv4 继续自动获取。'
+        return "代理已开启并保存：重启电脑或退出程序后仍经 $($plan.Gateway) 分流，直到点击「恢复自动」。IPv4 继续自动获取。"
     } catch {
         $cause = $_.Exception.Message
         try { $null = Restore-Network; throw "切换失败，已自动还原。原因：$cause" }
@@ -304,20 +334,24 @@ function Repair-Network {
 
 function Inspect-Network {
     $state = Read-State
+    $settingsError = ''
+    try { $configured = Get-ConfiguredGateway } catch { $configured = ''; $settingsError = $_.Exception.Message }
+    $target = if ($state) { [string]$state.Gateway } else { $configured }
     $items = @()
     foreach ($a in @(Get-NetAdapter -Physical | Where-Object { [string]$_.Status -eq 'Up' })) {
         $addresses = @(Get-Addresses $a)
         $v4 = @($addresses | Where-Object { $_.IPAddress -notlike '169.254.*' } | ForEach-Object { [string]$_.IPAddress })
         if ($v4.Count -eq 0) { continue }
         $plan = $null
-        try { $plan = Get-Plan $addresses } catch { }
+        $targetError = ''
+        try { $plan = Get-Plan $addresses $target } catch { $targetError = $_.Exception.Message }
         $dhcp = [string](Get-NetIPInterface -InterfaceIndex $a.ifIndex -AddressFamily IPv4).Dhcp
         $gw = @(Get-NetRoute -InterfaceIndex $a.ifIndex -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.NextHop })
         $dns = @(Get-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 | ForEach-Object { $_.ServerAddresses })
         $items += [pscustomobject]@{
             Id=([string]$a.InterfaceGuid).Trim('{}'); Name=[string]$a.Name; Address=($v4 -join ', ')
             Dhcp=($dhcp -eq 'Enabled'); Gateway=($gw -join ', '); Dns=($dns -join ', ')
-            Target=$(if ($plan) { $plan.Gateway } else { '' }); IPv6=(Get-IPv6Enabled $a)
+            TargetError=$targetError; Target=$(if ($plan) { $plan.Gateway } else { '' }); IPv6=(Get-IPv6Enabled $a)
         }
     }
     $active=$false
@@ -325,7 +359,7 @@ function Inspect-Network {
     if ($state) {
         try {
             $a = Get-AdapterById $state.AdapterId
-            $p = Get-Plan (Get-Addresses $a)
+            $p = Get-Plan (Get-Addresses $a) $state.Gateway
             $dns = @(Get-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 | ForEach-Object { $_.ServerAddresses })
             $active = ([string]$a.Status -eq 'Up' -and $p.Gateway -eq $state.Gateway -and
                 @(Get-OurRoutes $a $state).Count -eq $(if($state.RoutePrefixes){2}else{1}) -and
@@ -333,20 +367,21 @@ function Inspect-Network {
             $persistentReady = ($state.Schema -eq 2 -and @(Get-OurRoutes $a $state 'PersistentStore').Count -eq 2)
         } catch { $active=$false }
     }
-    return [pscustomobject]@{ Adapters=@($items); HasBackup=($null -ne $state); Active=$active; PersistentReady=$persistentReady; LegacyState=($null -ne $state -and $state.Schema -eq 1); RestorePending=($null -ne $state -and [bool]$state.RestorePending); BackupAdapter=$(if($state){$state.AdapterName}else{''}) }
+    return [pscustomobject]@{ ConfiguredGateway=$configured; SettingsError=$settingsError; BackupGateway=$(if($state){$state.Gateway}else{''}); Adapters=@($items); HasBackup=($null -ne $state); Active=$active; PersistentReady=$persistentReady; LegacyState=($null -ne $state -and $state.Schema -eq 1); RestorePending=($null -ne $state -and [bool]$state.RestorePending); BackupAdapter=$(if($state){$state.AdapterName}else{''}) }
 }
 
 if ($Mode -eq 'Library') { return }
 $operationMutex = $null
 $operationLock = $false
 try {
-    if ($Mode -in @('Proxy','Restore','Repair')) {
+    if ($Mode -in @('Proxy','Restore','Repair','SaveSettings')) {
         $operationMutex = New-Object System.Threading.Mutex($false,'Global\MAXsGatewaySwitch-operation-v1')
         try { $operationLock = $operationMutex.WaitOne(65000) }
         catch [System.Threading.AbandonedMutexException] { $operationLock=$true }
         if (-not $operationLock) { throw '另一个网络操作仍在执行，请稍后重试。' }
     }
     $message = switch ($Mode) {
+        'SaveSettings' { Save-Settings $Gateway }
         'Proxy' { Enable-Proxy $AdapterId }
         'Restore' { Restore-Network }
         'Repair' { Repair-Network }

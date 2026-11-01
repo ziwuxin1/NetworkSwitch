@@ -95,6 +95,39 @@ internal static class UiRegression {
                 Check((bool)Field(form,"hasBackup"),"Polling errors retain existing mode");
                 Check((int)Field(form,"logCount")==before+1,"Repeated polling error is logged once");
             }
+            calls.Clear();
+            using(var form=new MainForm((mode,id)=>{
+                calls.Add(mode);
+                var result=Result(mode=="Proxy",mode=="Proxy");
+                var data=(Dictionary<string,object>)result["Data"];
+                data["ConfiguredGateway"]="10.20.30.254";data["BackupGateway"]=mode=="Proxy"?"10.20.30.254":"";
+                data["Adapters"]=new object[]{new Dictionary<string,object>{{"Id","11111111-1111-1111-1111-111111111111"},{"Name","Friend LAN"},{"Address","10.20.30.45"},{"Gateway","10.20.30.1"},{"Dns","10.20.30.1"},{"Target","10.20.30.254"},{"Dhcp",true}}};
+                return result;
+            })) {
+                form.LoadAutoPreview();
+                var input=(TextBox)Field(form,"gatewayInput");
+                var save=(Button)Field(form,"saveGateway");
+                var proxy=(Button)Field(form,"proxy");
+                input.Text="10.20.30.254";
+                Check(save.Enabled&&!proxy.Enabled,"Unsaved IP enables Save and blocks switching with stale target");
+                Finish(form.Execute("SaveSettings"));
+                Check(calls.Count==1&&calls[0]=="SaveSettings"&&((string)Field(form,"pendingGateway"))=="10.20.30.254","Save dispatches requested IP without invoking Proxy");
+                Check(!save.Enabled&&proxy.Enabled,"Saved custom subnet enables switching");
+                Finish(form.Execute("Proxy"));
+                Check(!input.Enabled&&!save.Enabled&&((string)Field(form,"backupGateway"))=="10.20.30.254","Active custom gateway is displayed and IP editing is locked");
+                int before=calls.Count;Finish(form.Execute("SaveSettings"));
+                Check(calls.Count==before,"Save cannot run while backup exists");
+                Finish(form.Execute("Restore"));
+                Check(input.Enabled&&proxy.Enabled&&input.Text=="10.20.30.254","Restore unlocks IP and retains saved preference");
+            }
+            using(var form=new MainForm((mode,id)=>{
+                var result=Result(false,false);
+                ((Dictionary<string,object>)result["Data"])["ConfiguredGateway"]="172.16.0.254";
+                return result;
+            })) {
+                Finish(form.Execute("Inspect"));
+                Check(((TextBox)Field(form,"gatewayInput")).Text=="172.16.0.254","Fresh form loads saved IP from worker");
+            }
             Console.WriteLine("TOTAL: "+passed+" UI checks passed");return 0;
         }catch(Exception ex){Console.Error.WriteLine(ex);return 1;}
     }
