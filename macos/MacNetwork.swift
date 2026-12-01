@@ -196,9 +196,9 @@ final class MacNetwork: NetworkBackend {
         SCPreferencesSynchronize(preferences)
     }
 
-    func preflight(_ serviceID: String) throws -> ServiceInfo {
-        guard let selected = services().first(where: { $0.id == serviceID }), selected.eligible else {
-            throw SwitchError("仅支持通过 DHCP 连接 192.168.1.x/24 的家庭以太网或 Wi-Fi。")
+    func preflight(_ serviceID: String, gateway: String) throws -> ServiceInfo {
+        guard let selected = services().first(where: { $0.id == serviceID }), selected.eligible(gateway: gateway) else {
+            throw SwitchError("请选择通过 DHCP 连接、且与旁路由 IP 处于同一子网的以太网或 Wi-Fi。")
         }
         let primary = state("State:/Network/Global/IPv4")["PrimaryService"] as? String
         try require(primary == serviceID, "所选网卡不是当前 IPv4 主出口，请选择正在上网的网卡。")
@@ -217,12 +217,11 @@ final class MacNetwork: NetworkBackend {
         let serviceProxies = (try? config(serviceID, kSCNetworkProtocolTypeProxies)) ?? [:]
         try require(!enabledKeys.contains { (proxies[$0] as? NSNumber)?.boolValue == true ||
                     (serviceProxies[$0] as? NSNumber)?.boolValue == true }, "系统代理或 PAC 已开启，请先关闭。")
-        _ = try command("/usr/bin/nc", ["-z", "-G", "2", bypassGateway, "80"], timeout: 4)
-        try checkDNS()
+        try checkDNS(gateway: gateway)
         return selected
     }
-    func checkDNS() throws {
-        let output = try command("/usr/bin/dig", ["@" + bypassGateway, "example.com", "A", "+short", "+time=2", "+tries=1"], timeout: 4)
+    func checkDNS(gateway: String) throws {
+        let output = try command("/usr/bin/dig", ["@" + gateway, "example.com", "A", "+short", "+time=2", "+tries=1"], timeout: 4)
         try require(output.split(separator: "\n").contains { line in
             let pieces = line.split(separator: ".")
             return pieces.count == 4 && pieces.allSatisfy { Int($0).map { (0...255).contains($0) } ?? false }
@@ -230,25 +229,25 @@ final class MacNetwork: NetworkBackend {
     }
     func active(_ backup: Backup) throws -> Bool {
         guard let current = info(try service(backup.serviceID)), current.device == backup.device,
-              current.eligible, try settings(backup.serviceID) == backup.original.enabled,
-              state("Setup:/Network/Service/\(backup.serviceID)/DNS")["ServerAddresses"] as? [String] == [bypassGateway] else { return false }
+              current.eligible(gateway: backup.effectiveGateway), try settings(backup.serviceID) == backup.enabled,
+              state("Setup:/Network/Service/\(backup.serviceID)/DNS")["ServerAddresses"] as? [String] == [backup.effectiveGateway] else { return false }
         for address in ["1.1.1.1", "208.67.222.222"] {
             let output = try command("/sbin/route", ["-n", "get", address])
             let fields = Dictionary(output.split(separator: "\n").compactMap { line -> (String, String)? in
                 let parts = line.split(separator: ":", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
                 return parts.count == 2 ? (parts[0], parts[1]) : nil
             }, uniquingKeysWith: { _, last in last })
-            if fields["gateway"] != bypassGateway || fields["interface"] != backup.device { return false }
+            if fields["gateway"] != backup.effectiveGateway || fields["interface"] != backup.device { return false }
         }
         return true
     }
     func verifyRuntime(_ backup: Backup, enabled: Bool) throws {
         for _ in 0..<20 {
             if enabled {
-                if (try? active(backup)) == true { try checkDNS(); return }
+                if (try? active(backup)) == true { try checkDNS(gateway: backup.effectiveGateway); return }
             } else {
                 let rows = parseRouteTable(try command("/usr/sbin/netstat", ["-rn", "-f", "inet"]))
-                let routesGone = !rows.contains { $0.halfDefault && $0.device == backup.device && $0.gateway == bypassGateway }
+                let routesGone = !rows.contains { $0.halfDefault && $0.device == backup.device && $0.gateway == backup.effectiveGateway }
                 let configuredDNS = state("Setup:/Network/Service/\(backup.serviceID)/DNS")["ServerAddresses"] as? [String]
                 // configd's State DNS can still contain DHCP-provided servers;
                 // applied manual overrides live in Setup, not in the DHCP dictionary.

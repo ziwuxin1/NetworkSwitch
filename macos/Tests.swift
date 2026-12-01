@@ -17,14 +17,18 @@ final class FakeNetwork: NetworkBackend {
     var changeDNSOnVerify = false
     var writes = 0
     var allowPreflight = true
+    var address = "192.168.1.25"
+    var mask = "255.255.255.0"
+    var lastPreflightGateway: String?
     let id = "11111111-1111-1111-1111-111111111111"
     init(_ store: MemoryStore, _ settings: Settings = Settings(routes: nil, dns: nil)) {
         self.store = store; configuration = settings
     }
-    func preflight(_ serviceID: String) throws -> ServiceInfo {
+    func preflight(_ serviceID: String, gateway: String) throws -> ServiceInfo {
+        lastPreflightGateway = gateway
         if !allowPreflight { throw SwitchError("VPN conflict") }
-        return ServiceInfo(id: id, name: "Wi-Fi", device: "en0", addresses: ["192.168.1.25"],
-                           masks: ["255.255.255.0"], dhcp: true, router: "192.168.1.1", dns: ["192.168.1.1"])
+        return ServiceInfo(id: id, name: "Wi-Fi", device: "en0", addresses: [address],
+                           masks: [mask], dhcp: true, router: "192.168.1.1", dns: ["192.168.1.1"])
     }
     func settings(_ serviceID: String) throws -> Settings { configuration }
     func apply(_ settings: Settings, to serviceID: String) throws {
@@ -102,10 +106,10 @@ final class FakeNetwork: NetworkBackend {
         store.failSave = false; net.allowPreflight = false
         rejects("VPN/preflight failure stops enable") { try engine.enable(net.id) }
         check(store.backup == nil && net.writes == writesBefore, "Preflight rejection changes neither network nor backup")
-        net.allowPreflight = true; net.configuration = Settings(routes: Settings.bypassRoutes, dns: nil)
+        net.allowPreflight = true; net.configuration = Settings(routes: Settings.bypassRoutes(gateway: bypassGateway), dns: nil)
         rejects("Preexisting half-default routes are never taken over") { try engine.enable(net.id) }
 
-        let encoded = try JSONEncoder().encode(Backup(serviceID: net.id, serviceName: "Ethernet", device: "en5", original: original, created: Date()))
+        let encoded = try JSONEncoder().encode(Backup(gateway: bypassGateway, serviceID: net.id, serviceName: "Ethernet", device: "en5", original: original, created: Date()))
         let decoded = try JSONDecoder().decode(Backup.self, from: encoded)
         try decoded.validate()
         check(decoded.original == original, "Recovery encoding is lossless")
@@ -166,12 +170,80 @@ final class FakeNetwork: NetworkBackend {
         let localTunnel = [RouteRow(destination: "10.20/16", gateway: "link#15", device: "utun7")]
         try NetworkRoutes(ipv4: homeV4 + localTunnel, ipv6: []).validateIPv4Switch(selectedDevice: "en0")
         check(true, "A tunnel name or narrow local route alone is not an IPv4 default-route conflict")
-        let good = try net.preflight(net.id)
-        check(good.eligible, "Home DHCP interface is eligible")
+        let good = try net.preflight(net.id, gateway: bypassGateway)
+        check(good.eligible(gateway: bypassGateway), "Home DHCP interface is eligible")
         let manual = ServiceInfo(id: net.id, name: "Ethernet", device: "en0", addresses: ["192.168.1.25"], masks: ["255.255.255.0"], dhcp: false, router: "", dns: [])
-        check(!manual.eligible, "Manual IPv4 configuration is rejected")
+        check(!manual.eligible(gateway: bypassGateway), "Manual IPv4 configuration is rejected")
         let reserved = ServiceInfo(id: net.id, name: "Ethernet", device: "en0", addresses: [bypassGateway], masks: ["255.255.255.0"], dhcp: true, router: "", dns: [])
-        check(!reserved.eligible, "The bypass router address cannot be used as a client")
+        check(!reserved.eligible(gateway: bypassGateway), "The bypass router address cannot be used as a client")
+        // Custom gateways must flow through preflight, persisted routes/DNS and
+        // recovery without consulting UI preferences after the first mutation.
+        net.configuration = original
+        let customGateway = "192.168.1.200"
+        try engine.enable(net.id, gateway: customGateway)
+        check(net.lastPreflightGateway == customGateway, "Preflight receives the requested custom gateway")
+        check(net.configuration.dns == [customGateway], "Custom gateway supplies DNS")
+        check(net.configuration.routes == original.enabled(gateway: customGateway).routes,
+              "Both split routes use custom gateway and preserve unrelated routes")
+        check(store.backup?.schema == 2 && store.backup?.effectiveGateway == customGateway,
+              "Schema 2 persists the actual gateway")
+        let saved = try JSONEncoder().encode(store.backup!)
+        store.backup = try JSONDecoder().decode(Backup.self, from: saved)
+        try SwitchEngine(network: net, store: store).restore()
+        check(net.configuration == original && store.backup == nil,
+              "Reopened app restores custom gateway without preference access")
+
+        // A fixture with exactly the old schema (no gateway key) must decode.
+        let legacyJSON = """
+        {"schema":1,"serviceID":"11111111-1111-1111-1111-111111111111","serviceName":"Wi-Fi",
+         "device":"en0","original":{},"restorePending":false,"created":0}
+        """
+        let legacy = try JSONDecoder().decode(Backup.self, from: Data(legacyJSON.utf8))
+        try legacy.validate()
+        check(legacy.effectiveGateway == bypassGateway, "Legacy schema 1 resolves the original fixed gateway")
+        store.backup = legacy; net.configuration = legacy.enabled
+        try engine.restore()
+        check(net.configuration == automatic && store.backup == nil, "Schema 1 configurations restore after upgrade")
+        var missingGateway = decoded; missingGateway.gateway = nil
+        rejects("Schema 2 missing its gateway fails closed") { try missingGateway.validate() }
+        var wrongLegacy = legacy; wrongLegacy.gateway = customGateway
+        rejects("Schema 1 cannot smuggle a custom gateway") { try wrongLegacy.validate() }
+        var unsafeBackup = decoded; unsafeBackup.gateway = "192.168.1.1;echo bad"
+        rejects("Recovery rejects malformed gateway data") { try unsafeBackup.validate() }
+
+        net.address = "10.20.3.25"; net.mask = "255.255.254.0"
+        try engine.enable(net.id, gateway: "10.20.2.2")
+        check(net.configuration.dns == ["10.20.2.2"], "A non-192.168 network and /23 subnet work")
+        try engine.restore()
+        net.address = "172.16.2.10"; net.mask = "255.255.0.0"
+        try engine.enable(net.id, gateway: "172.16.0.1"); try engine.restore()
+        check(net.configuration == automatic, "A /16 network restores automatic DNS")
+        net.address = "192.168.5.130"; net.mask = "255.255.255.128"
+        try engine.enable(net.id, gateway: "192.168.5.129"); try engine.restore()
+        check(true, "A /25 subnet uses its actual network boundary")
+        let invalidGateways = ["", "192.168.5", "192.168.5.256", "192.168.005.129", "+192.168.5.129",
+            "192.168.5.129\n", "192.168.5.129;id", "::1", "0.0.0.0", "127.0.0.1", "169.254.1.1",
+            "224.0.0.1", "255.255.255.255", "192.168.5.130", "192.168.5.128", "192.168.5.255", "192.168.5.1"]
+        for gateway in invalidGateways {
+            let before = net.writes
+            rejects("Invalid/off-subnet gateway rejected: \(gateway.debugDescription)") { try engine.enable(net.id, gateway: gateway) }
+            check(net.writes == before && store.backup == nil, "Rejected gateway leaves network and recovery untouched")
+        }
+        for mask in ["0.0.0.0", "255.0.255.0", "255.255.255.254", "255.255.255.255", "invalid"] {
+            net.mask = mask
+            rejects("Invalid or unsupported subnet rejected: \(mask)") { try engine.enable(net.id, gateway: "192.168.5.129") }
+        }
+        net.address = "10.20.3.25"; net.mask = "255.255.254.0"
+        net.failApplyOnce = true
+        rejects("Custom gateway partial write triggers rollback") { try engine.enable(net.id, gateway: "10.20.2.2") }
+        check(net.configuration == automatic && store.backup == nil, "Custom rollback restores original configuration")
+        net.failEnableVerify = true; net.failRestoreVerify = true
+        rejects("Custom gateway failed rollback retains recovery") { try engine.enable(net.id, gateway: "10.20.2.2") }
+        check(store.backup?.effectiveGateway == "10.20.2.2" && store.backup?.restorePending == true,
+              "Pending recovery retains custom gateway")
+        net.failEnableVerify = false; net.failRestoreVerify = false
+        try engine.restore()
+        check(store.backup == nil, "Custom recovery can be retried")
         print("TOTAL: \(count) checks passed; no system network writes")
     }
 }
