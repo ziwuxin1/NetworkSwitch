@@ -59,7 +59,9 @@
 
 **Windows v2.4.0** 新增自定义旁路由 IP。下载完整包或独立 EXE 后即可使用；也可以运行 `source/build.ps1` 从源码构建。
 
-**[下载 macOS 1.0.0 正式版](https://github.com/ziwuxin1/NetworkSwitch/releases/tag/macos-v1.0.0)**：原生窗口和菜单栏版本，支持 Apple 芯片与 Intel，最低 macOS 13；包含 IPv6 隧道路由引起的 VPN 误报修复。见 [macOS 使用说明与构建方法](macos/README.md)。Windows 下载如下。
+**macOS 1.1.0 已同步 Windows v2.4.0 的自定义旁路由 IP 功能，支持保存地址、实际子网校验和旧版配置恢复。[下载构建产物](https://github.com/ziwuxin1/NetworkSwitch/actions/workflows/macos.yml?query=branch%3Acodex%2Fmacos-custom-gateway) · [macOS 使用与构建说明](macos/README.md)。
+
+[下载 macOS 1.0.0 正式版](https://github.com/ziwuxin1/NetworkSwitch/releases/tag/macos-v1.0.0)**：原生窗口和菜单栏版本，支持 Apple 芯片与 Intel，最低 macOS 13；包含 IPv6 隧道路由引起的 VPN 误报修复。见 [macOS 使用说明与构建方法](macos/README.md)。Windows 下载如下。
 
 **[下载 NetworkSwitch v2.4.0 完整包](https://github.com/ziwuxin1/NetworkSwitch/releases/download/v2.4.0/NetworkSwitch-v2.4.0.zip)**
 
